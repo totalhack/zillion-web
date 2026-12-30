@@ -451,4 +451,43 @@ describe("ReportResultTable", () => {
     expect(vm.getActiveDataString()).toContain('"Boston Red Sox",25.00%,42.00%');
     expect(vm.getActiveDataString()).toContain('"__ROLLUP__",40,12.5');
   });
+
+  it("rounds metric values with configured warehouse or ad-hoc rounding to remove float tails", () => {
+    vi.mocked(readMetrics).mockReturnValue({
+      margin: { aggregation: "mean", name: "margin", rounding: 2, type: "numeric" },
+      revenue: { aggregation: "sum", name: "revenue", rounding: 2, type: "numeric" },
+    } as any);
+    vi.mocked(readReportRequest).mockReturnValue({
+      dimensions: ["franchise_name"],
+      metrics: ["margin", "revenue", { name: "custom_profit", rounding: 1 }],
+    } as any);
+    vi.mocked(readReportResult).mockReturnValue({
+      columns: ["Franchise Name", "Margin", "Revenue", "Custom Profit"],
+      data: [
+        ["Boston Red Sox", 0.25000000000000006, 178728.46000000002, -0.0001],
+        ["__ROLLUP__", 0.22999999999999998, 1717568.6099999999, 204734.27999999997],
+      ],
+      display_name_map: {
+        custom_profit: "Custom Profit",
+        franchise_name: "Franchise Name",
+        margin: "Margin",
+        revenue: "Revenue",
+      },
+      duration: 1,
+      is_partial: false,
+      query_summaries: [],
+      rollup_marker: "__ROLLUP__",
+      unsupported_grain_metrics: {},
+    } as any);
+
+    const wrapper = mountTable();
+    const vm = wrapper.vm as any;
+
+    expect(vm.reportData).toEqual([
+      { _id: 0, _isRollup: false, "Custom Profit": 0, "Franchise Name": "Boston Red Sox", Margin: 0.25, Revenue: 178728.46 },
+      { _id: 1, _isRollup: true, "Custom Profit": 204734.3, "Franchise Name": "__ROLLUP__", Margin: 0.23, Revenue: 1717568.61 },
+    ]);
+    expect(Object.is(vm.reportData[0]["Custom Profit"], -0)).toBe(false);
+    expect(vm.getExportRow(vm.displayReportData[0]).Revenue).toBe(178728.46);
+  });
 });

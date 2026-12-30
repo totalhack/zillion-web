@@ -27,8 +27,7 @@ alembic = "^1.4.2"
 sqlalchemy = "^1.4.50"
 pyjwt = "^2.15.1"
 rollbar = "^1.2.0"
-zillion = "0.15.3"
-orjson = "^3.3.0"
+zillion = "0.16.0"
 setuptools = "^80.0.0"
 
 [tool.poetry.dev-dependencies]

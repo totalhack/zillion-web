@@ -56,6 +56,7 @@ import { Component, Mixins, Prop, Watch } from "vue-property-decorator";
 import { pick } from "lodash";
 import * as Papa from "papaparse";
 import ReportManagerMixin from "@/components/mixins/ReportManagerMixin.vue";
+import { roundNumericValue } from "@/reportWindowing";
 import ContextMenu from "./ContextMenu.vue";
 
 @Component({
@@ -415,6 +416,35 @@ export default class ReportResultTable extends Mixins(ReportManagerMixin) {
     return result;
   }
 
+  get metricRoundingByDisplayName() {
+    const result: Record<string, number> = {};
+    const requestMetrics = this.reportRequest?.metrics || [];
+    const requestMetricByName: Record<string, any> = {};
+
+    for (const metric of requestMetrics) {
+      const metricName = this.getMetricName(metric);
+      if (metricName && typeof metric !== "string") {
+        requestMetricByName[metricName] = metric;
+      }
+    }
+
+    for (const column of this.reportColumns) {
+      const columnRaw = this.reportReverseDisplayNameMap[column];
+      const requestMetric = columnRaw ? requestMetricByName[columnRaw] : null;
+      if (Number.isInteger(requestMetric?.rounding)) {
+        result[column] = requestMetric.rounding;
+        continue;
+      }
+
+      const field = columnRaw ? this.fieldDefFromName(columnRaw) : null;
+      if (Number.isInteger(field?.rounding)) {
+        result[column] = field.rounding;
+      }
+    }
+
+    return result;
+  }
+
   get reportData() {
     const result: any[] = [];
 
@@ -422,6 +452,7 @@ export default class ReportResultTable extends Mixins(ReportManagerMixin) {
       const dimensions = this.reportDimensionsDisplay;
       const columns = this.reportResult.columns;
       const reportData = this.reportResult.data;
+      const roundingByColumn = this.metricRoundingByDisplayName;
 
       for (let i = 0; i < reportData.length; i++) {
         const row: any = {};
@@ -429,9 +460,11 @@ export default class ReportResultTable extends Mixins(ReportManagerMixin) {
 
         for (let j = 0; j < columns.length; j++) {
           const columnName = columns[j];
-          const columnVal = reportData[i][j];
+          let columnVal = reportData[i][j];
           if (dimensions.includes(columnName) && columnVal === this.rollupMarker) {
             isRollup = true;
+          } else if (typeof columnVal === "number" && columnName in roundingByColumn) {
+            columnVal = roundNumericValue(columnVal, roundingByColumn[columnName]);
           }
           row[columnName] = columnVal;
         }

@@ -710,22 +710,23 @@ function finalizeMetricValue(accumulator: IMetricAccumulator, metricInfo: IMetri
   return accumulator.rawValue;
 }
 
-function roundNumericValue(value: number, rounding: number | null) {
+export function roundNumericValue(value: number, rounding: number | null) {
   if (rounding === null || !Number.isFinite(value)) {
     return value;
   }
 
+  let rounded: number;
   if (rounding === 0) {
-    return Math.round(value);
-  }
-
-  if (rounding > 0) {
+    rounded = Math.round(value);
+  } else if (rounding > 0) {
     const factor = 10 ** rounding;
-    return Math.round((value + Number.EPSILON) * factor) / factor;
+    rounded = Math.round((value + Math.sign(value) * Number.EPSILON) * factor) / factor;
+  } else {
+    const factor = 10 ** Math.abs(rounding);
+    rounded = Math.round(value / factor) * factor;
   }
 
-  const factor = 10 ** Math.abs(rounding);
-  return Math.round(value / factor) * factor;
+  return rounded === 0 ? 0 : rounded;
 }
 
 function applyMetricRoundingToRow(row: RowObject, metricInfos: IMetricInfo[]) {

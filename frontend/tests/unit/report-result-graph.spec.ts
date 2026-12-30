@@ -343,4 +343,265 @@ describe("ReportResultGraph", () => {
     const chart = vi.mocked(bb.generate).mock.results.at(-1)?.value;
     expect(chart.resize).toHaveBeenLastCalledWith({ height: 320 });
   });
+
+  it("positions tooltips using billboard.js v3 pos coordinates", () => {
+    const wrapper = mountGraph();
+    const vm = wrapper.vm as any;
+    const container = document.getElementById("bb-container");
+    Object.defineProperty(container, "clientWidth", {
+      configurable: true,
+      value: 600,
+    });
+
+    const options = vm.getBaseChartOptions();
+    const leftHalf = options.tooltip.position([], 0, 0, null, { x: 100, y: 200 });
+    expect(leftHalf).toEqual({ left: 185, top: 75 });
+
+    const rightHalf = options.tooltip.position([], 0, 0, null, { x: 450, y: 50 });
+    expect(rightHalf).toEqual({ left: 300, top: 0 });
+    expect(options.padding.bottom).toBeUndefined();
+  });
+
+  it("computes finite x-axis height for numeric x-axis dimensions", () => {
+    vi.mocked(readDimensions).mockReturnValue({
+      hour_of_day: { name: "hour_of_day", type: "integer" },
+    });
+    vi.mocked(readReportRequest).mockReturnValue({
+      dimensions: ["hour_of_day"],
+      metrics: ["hits"],
+    } as any);
+    vi.mocked(readReportResult).mockReturnValue({
+      columns: ["Hour of Day", "H"],
+      data: Array.from({ length: 24 }, (_, hour) => [hour, hour * 10]),
+      display_name_map: {
+        hour_of_day: "Hour of Day",
+        hits: "H",
+      },
+      duration: 1,
+      is_partial: false,
+      query_summaries: [],
+      rollup_marker: "__ROLLUP__",
+      unsupported_grain_metrics: {},
+    } as any);
+
+    const wrapper = mount(ReportResultGraph as any, {
+      attachTo: document.body,
+      mocks: {
+        $store: store,
+        $vuetify: { breakpoint: { mobile: false } },
+      },
+      propsData: {
+        graphOptions: { graphType: "line", logYScale: false, multiAxis: false },
+        resultLayout: null,
+        seriesSearchTerm: "",
+        tab: null,
+      },
+    });
+    const vm = wrapper.vm as any;
+    const options = vm.chartOptions;
+
+    expect(Number.isFinite(options.axis.x.height)).toBe(true);
+    expect(options.axis.x.height).toBeGreaterThan(0);
+  });
+
+  it("normalizes null categorical x values and excludes x column from stacked groups", () => {
+    vi.mocked(readDimensions).mockReturnValue({
+      franchise_name: { name: "franchise_name", type: "varchar" },
+    });
+    vi.mocked(readReportRequest).mockReturnValue({
+      dimensions: ["franchise_name"],
+      metrics: ["hits", "runs"],
+    } as any);
+    vi.mocked(readReportResult).mockReturnValue({
+      columns: ["Franchise Name", "H", "R"],
+      data: [
+        ["Boston Red Sox", 10, 1],
+        [null, 15, 2],
+        ["Chicago Cubs", 20, 3],
+      ],
+      display_name_map: {
+        franchise_name: "Franchise Name",
+        hits: "H",
+        runs: "R",
+      },
+      duration: 1,
+      is_partial: false,
+      query_summaries: [],
+      rollup_marker: "__ROLLUP__",
+      unsupported_grain_metrics: {},
+    } as any);
+
+    const wrapper = mount(ReportResultGraph as any, {
+      attachTo: document.body,
+      mocks: {
+        $store: store,
+        $vuetify: { breakpoint: { mobile: false } },
+      },
+      propsData: {
+        graphOptions: { graphType: "stackedBar", logYScale: false, multiAxis: false },
+        resultLayout: null,
+        seriesSearchTerm: "",
+        tab: null,
+      },
+    });
+    const vm = wrapper.vm as any;
+    const options = vm.chartOptions;
+
+    expect(vm.chartDataXDimColumn).toEqual(["Franchise Name", "Boston Red Sox", "null", "Chicago Cubs"]);
+    expect(options.data.groups).toEqual([["H", "R"]]);
+  });
+
+  it("falls back to category axis for non-ISO date formats like YYYY-MM, YYYY-WNN, and YYYY-QN", () => {
+    for (const sampleValues of [
+      ["2025-01", "2025-02", "2025-03"],
+      ["2025-W01", "2025-W02", "2025-W10"],
+      ["2025-Q1", "2025-Q2", "2025-Q3"],
+    ]) {
+      vi.mocked(readDimensions).mockReturnValue({
+        period_dim: { name: "period_dim", type: "date" },
+      });
+      vi.mocked(readReportRequest).mockReturnValue({
+        dimensions: ["period_dim"],
+        metrics: ["hits"],
+      } as any);
+      vi.mocked(readReportResult).mockReturnValue({
+        columns: ["Period", "H"],
+        data: sampleValues.map((value, idx) => [value, (idx + 1) * 10]),
+        display_name_map: {
+          period_dim: "Period",
+          hits: "H",
+        },
+        duration: 1,
+        is_partial: false,
+        query_summaries: [],
+        rollup_marker: "__ROLLUP__",
+        unsupported_grain_metrics: {},
+      } as any);
+
+      const wrapper = mountGraph();
+      const vm = wrapper.vm as any;
+      expect(vm.effectiveXDimType).toBe("string");
+      expect(vm.xOptions.type).toBe("category");
+      expect(vm.chartDataXDimColumn).toEqual(["Period", ...sampleValues]);
+    }
+  });
+
+  it("orders month, week (including unpadded), and quarter categories chronologically across sparse z-dims", () => {
+    vi.mocked(readDimensions).mockReturnValue({
+      channel: { name: "channel", type: "varchar" },
+      week: { name: "week", type: "varchar" },
+    });
+    vi.mocked(readReportRequest).mockReturnValue({
+      dimensions: ["channel", "week"],
+      metrics: ["hits"],
+    } as any);
+    vi.mocked(readReportResult).mockReturnValue({
+      columns: ["Channel", "Week", "H"],
+      data: [
+        ["Organic", "2025-W10", 100],
+        ["Organic", "2025-W2", 20],
+        ["Paid", "2025-W1", 10],
+        ["Paid", "2025-W3", 30],
+        ["Paid", "2025-W10", 110],
+      ],
+      display_name_map: {
+        channel: "Channel",
+        week: "Week",
+        hits: "H",
+      },
+      duration: 1,
+      is_partial: false,
+      query_summaries: [],
+      rollup_marker: "__ROLLUP__",
+      unsupported_grain_metrics: {},
+    } as any);
+
+    const wrapper = mountGraph();
+    const vm = wrapper.vm as any;
+    const cols = Object.fromEntries(vm.chartData.columns.map((c: any[]) => [c[0], c.slice(1)]));
+
+    expect(cols["Week"]).toEqual(["2025-W1", "2025-W2", "2025-W3", "2025-W10"]);
+    expect(cols["H/Organic"]).toEqual([null, 20, null, 100]);
+    expect(cols["H/Paid"]).toEqual([10, null, 30, 110]);
+  });
+
+  it("excludes column header from x-axis height calculation and caps truncated labels", () => {
+    vi.mocked(readDimensions).mockReturnValue({
+      hour_of_day: { name: "hour_of_day", type: "integer" },
+    });
+    vi.mocked(readReportRequest).mockReturnValue({
+      dimensions: ["hour_of_day"],
+      metrics: ["hits"],
+    } as any);
+    vi.mocked(readReportResult).mockReturnValue({
+      columns: ["A Very Long Column Display Name That Should Not Inflate Tick Height", "H"],
+      data: Array.from({ length: 24 }, (_, hour) => [hour, hour * 5]),
+      display_name_map: {
+        hour_of_day: "A Very Long Column Display Name That Should Not Inflate Tick Height",
+        hits: "H",
+      },
+      duration: 1,
+      is_partial: false,
+      query_summaries: [],
+      rollup_marker: "__ROLLUP__",
+      unsupported_grain_metrics: {},
+    } as any);
+
+    const numericWrapper = mount(ReportResultGraph as any, {
+      attachTo: document.body,
+      mocks: {
+        $store: store,
+        $vuetify: { breakpoint: { mobile: false } },
+      },
+      propsData: {
+        graphOptions: { graphType: "line", logYScale: false, multiAxis: false },
+        resultLayout: null,
+        seriesSearchTerm: "",
+        tab: null,
+      },
+    });
+    const numericVm = numericWrapper.vm as any;
+    expect(numericVm.xAxisMaxLength).toBe(2);
+    expect(numericVm.chartOptions.axis.x.height).toBeLessThan(40);
+
+    vi.mocked(readDimensions).mockReturnValue({
+      partner: { name: "partner", type: "varchar" },
+    });
+    vi.mocked(readReportRequest).mockReturnValue({
+      dimensions: ["partner"],
+      metrics: ["hits"],
+    } as any);
+    vi.mocked(readReportResult).mockReturnValue({
+      columns: ["Partner", "H"],
+      data: [["P".repeat(120), 42]],
+      display_name_map: {
+        partner: "Partner",
+        hits: "H",
+      },
+      duration: 1,
+      is_partial: false,
+      query_summaries: [],
+      rollup_marker: "__ROLLUP__",
+      unsupported_grain_metrics: {},
+    } as any);
+
+    const longWrapper = mount(ReportResultGraph as any, {
+      attachTo: document.body,
+      mocks: {
+        $store: store,
+        $vuetify: { breakpoint: { mobile: false } },
+      },
+      propsData: {
+        graphOptions: { graphType: "bar", logYScale: false, multiAxis: false },
+        resultLayout: null,
+        seriesSearchTerm: "",
+        tab: null,
+      },
+    });
+    const longVm = longWrapper.vm as any;
+    const formatted = longVm.xOptions.tick.format(0, "P".repeat(120));
+    expect(formatted.length).toBe(longVm.maxXCharsAllowed);
+    expect(formatted.endsWith("…")).toBe(true);
+    expect(longVm.chartOptions.axis.x.height).toBeLessThanOrEqual(longVm.maxXAxisHeight);
+  });
 });

@@ -1,7 +1,11 @@
+from decimal import Decimal
+import math
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from marshmallow.exceptions import ValidationError
+import numpy as np
+import pandas as pd
 from sqlalchemy.orm import Session
 from tlbx import st, pp, get_string_format_args, json
 from zillion.core import InvalidFieldException, ZillionException
@@ -77,11 +81,61 @@ def inactive_user_response():
     return {"success": False, "reason": "User is not active"}
 
 
+def _round_object_cell(value: Any, precision: int) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, np.number, Decimal)):
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            return numeric
+        rounded = round(numeric, precision)
+        return 0.0 if rounded == 0 else rounded
+    return value
+
+
+def _apply_result_rounding(df: pd.DataFrame, result: Any, display_names: bool = True) -> pd.DataFrame:
+    metrics = getattr(result, "metrics", None)
+    if not metrics or df.empty:
+        return df
+
+    display_name_map = getattr(result, "display_name_map", None) or {}
+    rounding_map = {}
+    for metric_name, metric in metrics.items():
+        precision = getattr(metric, "rounding", None)
+        if precision is None:
+            continue
+        col_name = display_name_map.get(metric_name, metric_name) if display_names else metric_name
+        rounding_map[col_name] = precision
+
+    if not rounding_map:
+        return df
+
+    df = df.copy()
+    is_multiindex = isinstance(df.columns, pd.MultiIndex)
+    for col in df.columns:
+        metric_key = col[0] if is_multiindex else col
+        precision = rounding_map.get(metric_key)
+        if precision is None:
+            continue
+        series = df[col]
+        if pd.api.types.is_numeric_dtype(series):
+            rounded = series.round(precision)
+            if pd.api.types.is_float_dtype(rounded):
+                rounded = rounded.mask(rounded == 0, 0.0)
+            df[col] = rounded
+        else:
+            df[col] = series.map(lambda v, p=precision: _round_object_cell(v, p))
+
+    return df
+
+
 def process_report_result(result, display_names=True):
     if display_names:
         df = result.df_display
     else:
         df = result.df
+
+    df = _apply_result_rounding(df, result, display_names=display_names)
 
     if result.dimensions:
         df = df.reset_index()

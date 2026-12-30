@@ -49,13 +49,149 @@ import "billboard.js/dist/billboard.css";
 import "billboard.js/dist/theme/insight.css";
 
 import { schemeTableau10 } from "d3-scale-chromatic";
-import { select, mouse } from "d3-selection";
+import { select } from "d3-selection";
 
 // TODO: remove eventually: https://github.com/naver/billboard.js/issues/1619
 selection();
 line();
 
 const chartColorPattern = [...schemeTableau10];
+
+const ISO_DATE_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const ISO_DATETIME_RE =
+  /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)$/;
+const YEAR_MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+const YEAR_WEEK_RE = /^(\d{4})-W(\d{1,2})$/i;
+const YEAR_QUARTER_RE = /^(\d{4})-Q([1-4])$/i;
+
+function isValidCalendarDate(year: number, month: number, day: number) {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function isValidIsoDateString(value: unknown) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) {
+    return false;
+  }
+  return isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+function isValidIsoDateTimeString(value: unknown) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const match = ISO_DATETIME_RE.exec(value);
+  if (!match) {
+    return false;
+  }
+  return isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+function parseChronologicalPeriodKey(value: unknown): { kind: string; key: number[] } | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  let match = YEAR_MONTH_RE.exec(value);
+  if (match) {
+    return { kind: "month", key: [Number(match[1]), Number(match[2])] };
+  }
+
+  match = YEAR_WEEK_RE.exec(value);
+  if (match) {
+    const week = Number(match[2]);
+    if (week >= 0 && week <= 53) {
+      return { kind: "week", key: [Number(match[1]), week] };
+    }
+    return null;
+  }
+
+  match = YEAR_QUARTER_RE.exec(value);
+  if (match) {
+    return { kind: "quarter", key: [Number(match[1]), Number(match[2])] };
+  }
+
+  match = ISO_DATE_RE.exec(value);
+  if (match && isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) {
+    return { kind: "date", key: [Number(match[1]), Number(match[2]), Number(match[3])] };
+  }
+
+  match = ISO_DATETIME_RE.exec(value);
+  if (match && isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) {
+    return {
+      kind: "datetime",
+      key: [
+        Number(match[1]),
+        Number(match[2]),
+        Number(match[3]),
+        Number(match[4]),
+        Number(match[5]),
+        Number(match[6]),
+      ],
+    };
+  }
+
+  return null;
+}
+
+function compareNumberTuples(a: number[], b: number[]) {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return a.length - b.length;
+}
+
+function sortChronologicalPeriodValues(values: any[]) {
+  const parsedEntries: Array<{ value: any; parsed: { kind: string; key: number[] } | null }> = [];
+  let expectedKind: string | null = null;
+  let nonEmptyCount = 0;
+
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") {
+      parsedEntries.push({ value, parsed: null });
+      continue;
+    }
+
+    const parsed = parseChronologicalPeriodKey(value);
+    if (!parsed) {
+      return values;
+    }
+    if (expectedKind === null) {
+      expectedKind = parsed.kind;
+    } else if (parsed.kind !== expectedKind) {
+      return values;
+    }
+    nonEmptyCount += 1;
+    parsedEntries.push({ value, parsed });
+  }
+
+  if (nonEmptyCount < 2) {
+    return values;
+  }
+
+  return parsedEntries
+    .slice()
+    .sort((a, b) => {
+      if (a.parsed === null && b.parsed === null) {
+        return 0;
+      }
+      if (a.parsed === null) {
+        return 1;
+      }
+      if (b.parsed === null) {
+        return -1;
+      }
+      return compareNumberTuples(a.parsed.key, b.parsed.key);
+    })
+    .map((entry) => entry.value);
+}
 
 @Component
 export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
@@ -66,7 +202,8 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
 
   public $chart: any = null;
   public showLegend: boolean = true;
-  public maxXCharsAllowed = 40;
+  public maxXCharsAllowed = 30;
+  public maxXAxisHeight = 210;
   public defaultChartHeight = 320;
   public defaultWideChartHeight = 380;
   public manuallyHiddenSeriesIds: string[] = [];
@@ -248,8 +385,60 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
     return this.fieldType(dim);
   }
 
+  get rawXDimValues() {
+    if (!this.xDim || !this.reportResult) {
+      return [];
+    }
+    const seen = new Set();
+    const values: any[] = [];
+    for (const reportRow of this.reportResult.data) {
+      if (this.isRollupRow(reportRow)) {
+        continue;
+      }
+      const xValue = reportRow[this.xDimIndex!];
+      if (!seen.has(xValue)) {
+        seen.add(xValue);
+        values.push(xValue);
+      }
+    }
+    return values;
+  }
+
+  get effectiveXDimType() {
+    const dimType = this.xDimType;
+    if (dimType !== "date" && dimType !== "datetime") {
+      return dimType;
+    }
+
+    const nonEmptyValues = this.rawXDimValues.filter(
+      (value) => value !== null && value !== undefined && value !== ""
+    );
+    if (!nonEmptyValues.length) {
+      return dimType;
+    }
+
+    const validator = dimType === "date" ? isValidIsoDateString : isValidIsoDateTimeString;
+    return nonEmptyValues.every((value) => validator(value)) ? dimType : "string";
+  }
+
   get xIsCategorical() {
     return (this.xOptions as any).type === "category";
+  }
+
+  get xDimIsCategoricalType() {
+    if (!this.xDim) {
+      return false;
+    }
+    const nonCategoricalTypes = [
+      "integer",
+      "smallinteger",
+      "biginteger",
+      "float",
+      "numeric",
+      "date",
+      "datetime",
+    ];
+    return !nonCategoricalTypes.includes(this.effectiveXDimType);
   }
 
   get dataHasZDims() {
@@ -314,7 +503,18 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
       }
 
       if (this.xDim) {
-        columns[xDim!] = [xDim].concat(Array.from(xDimValueMap.keys()));
+        let orderedRawXValues = Array.from(xDimValueMap.keys());
+        if (this.xDimIsCategoricalType) {
+          orderedRawXValues = sortChronologicalPeriodValues(orderedRawXValues);
+          xDimValueMap.clear();
+          orderedRawXValues.forEach((val, idx) => {
+            xDimValueMap.set(val, idx);
+          });
+        }
+        const xValues = orderedRawXValues.map((val) =>
+          this.xDimIsCategoricalType && (val === null || val === undefined) ? "null" : val
+        );
+        columns[xDim!] = [xDim].concat(xValues);
       }
 
       const xDimLength = xDimValueMap.size;
@@ -500,7 +700,7 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
     }
 
     const xLen = this.chartDataXDimColumn.length - 1;
-    const dimType = this.xDimType;
+    const dimType = this.effectiveXDimType;
     let options = {};
 
     switch (dimType) {
@@ -574,7 +774,10 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
               if (typeof name !== "string") {
                 name = JSON.stringify(name);
               }
-              return name.substr(0, this.maxXCharsAllowed);
+              if (name.length > this.maxXCharsAllowed) {
+                return name.slice(0, this.maxXCharsAllowed - 1) + "…";
+              }
+              return name;
             },
           },
         };
@@ -618,17 +821,18 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
       padding: {
         top: 2,
         right: 32 + (this.showY2 ? 40 : 0),
-        bottom: 8,
+        // Omit bottom so Billboard v3 reserves the computed X-axis height instead of overriding it.
       },
       legend: {
         show: false,
       },
       tooltip: {
         grouped: true,
-        position: (data, width, height, element) => {
-          const coord = mouse(element);
-          let top = coord[1];
-          let left = coord[0];
+        position: (data, width, height, element, pos) => {
+          const coordX = pos?.x ?? 0;
+          const coordY = pos?.y ?? 0;
+          let top = coordY;
+          let left = coordX;
 
           const container = document.getElementById("bb-container");
           if (container) {
@@ -642,14 +846,14 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
               pushRight = 20;
             }
 
-            if (coord[0] > containerWidth / 2) {
+            if (coordX > containerWidth / 2) {
               // We are on the right half, put tooltips left
-              left = coord[0] - tooltipWidth;
+              left = coordX - tooltipWidth;
             } else {
-              left = coord[0] + pushRight;
+              left = coordX + pushRight;
             }
 
-            top = Math.max(coord[1] - tooltipHeight / 2, 0);
+            top = Math.max(coordY - tooltipHeight / 2, 0);
           }
           return { top, left };
         },
@@ -663,7 +867,7 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
       };
     }
 
-    if (this.xDim && this.xDimType === "datetime") {
+    if (this.xDim && this.effectiveXDimType === "datetime") {
       (options as any).data.xFormat = "%Y-%m-%d %H:%M:%S";
     }
 
@@ -694,7 +898,7 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
         break;
       case "stackedBar":
         options.data.type = "bar";
-        for (const column of this.chartDataColumns) {
+        for (const column of this.chartDataColumnsNoXDim) {
           groups.push(column[0]);
         }
         options.data["groups"] = [groups];
@@ -711,7 +915,7 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
             only: (options.axis.x as any).type === "category" ? false : true,
           },
         };
-        for (const column of this.chartDataColumns) {
+        for (const column of this.chartDataColumnsNoXDim) {
           groups.push(column[0]);
         }
         options.data["groups"] = [groups];
@@ -723,7 +927,7 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
             ratio: 0.9,
           },
         };
-        for (const column of this.chartDataColumns) {
+        for (const column of this.chartDataColumnsNoXDim) {
           groups.push(column[0]);
         }
         options.data["groups"] = [groups];
@@ -737,21 +941,26 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
   }
 
   get xAxisMaxLength() {
-    const xData = this.chartDataXDimColumn;
-    const maxXLen = Math.max(...xData.map((el) => (el === null ? null : el.length)));
+    const xValues = this.chartDataXDimValues;
+    const maxXLen = Math.max(
+      0,
+      ...xValues.map((el) => (el === null || el === undefined ? 0 : String(el).length))
+    );
     return Math.min(maxXLen, this.maxXCharsAllowed);
   }
 
   setXAxisHeight(options) {
-    const xData = this.chartDataXDimColumn;
-    const maxXLen = Math.max(...xData.map((el) => (el === null ? null : el.length)));
+    const xValues = this.chartDataXDimValues;
+    const maxXLen = Math.max(
+      0,
+      ...xValues.map((el) => (el === null || el === undefined ? 0 : String(el).length))
+    );
     const maxCategories = 12;
 
-    // Hack to make more room when there are many categorical
-    // x ticks or they have long values
-    if (xData.length > maxCategories || maxXLen > this.maxXCharsAllowed) {
-      // Multiplier is somewhat arbitrary. Needs more testing.
-      const height = 10 + 6 * Math.min(maxXLen, this.maxXCharsAllowed);
+    // Reserve bounded vertical room when there are many x ticks or long labels
+    if (xValues.length > maxCategories || maxXLen > this.maxXCharsAllowed) {
+      const effectiveLen = Math.min(maxXLen, this.maxXCharsAllowed);
+      const height = Math.min(this.maxXAxisHeight, Math.ceil(16 + 6.6 * effectiveLen));
       options.axis.x["height"] = height;
     }
   }
@@ -867,6 +1076,9 @@ export default class ReportResultGraph extends Mixins(ReportManagerMixin) {
 
   @Watch("logYScale")
   onLogYScaleChanged(val: object, oldVal: object) {
+    if (!this.$chart) {
+      return;
+    }
     if (val) {
       this.$chart.config("axis.y.type", "log");
     } else {
